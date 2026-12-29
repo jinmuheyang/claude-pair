@@ -1,9 +1,7 @@
 ---
 name: claude-pair
 description: >-
-  Claude Code CLI: heavy coding, test-guarded fix loops, read-only code/diff
-  review, parallel worktrees, or blind peer design/co-review. Use when
-  targeting Claude Code.
+  Claude Code CLI: heavy coding, test-guarded fix loops, read-only code/diff review, parallel worktrees, or blind peer design/co-review. Use when targeting Claude Code.
 ---
 
 # Claude Pair

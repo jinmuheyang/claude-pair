@@ -1,70 +1,45 @@
-"""Shared constants, atomic I/O, process helpers, image encoding, recursion guard, and CLI discovery."""
+"""Provider-neutral constants, state-root resolution, recursion guard, atomic I/O, and process helpers."""
 
 from __future__ import annotations
 
-import base64
 import ctypes
 import datetime as dt
 import errno
 import json
 import os
-import platform
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-PROVIDER = "claude"
 DEFAULT_MODE = "workspace-write"
-DEFAULT_BACKEND = "print"
 DEFAULT_TIMEOUT_SECONDS = 21600  # 6 hours
 DEFAULT_IDLE_TIMEOUT_SECONDS = 0.0  # 0 = disabled
 DEFAULT_MAX_INLINE_BYTES = 45000
-DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MB
+DEFAULT_CLI_PAIR_HOME_NAME = ".cli-pair"
+SUPPORTED_PROVIDERS: tuple[str, ...] = ("codex", "claude", "agy")
 
-
-def _env_path_or_default(env_var: str, default: Path) -> Path:
-    raw = os.environ.get(env_var, "").strip()
-    return Path(raw).expanduser().resolve() if raw else default.expanduser().resolve()
-
-
-DEFAULT_RUNS_ROOT = _env_path_or_default(
-    "CLAUDE_PAIR_RUNS_ROOT",
-    Path.home() / ".claude-pair" / "runs",
+HOST_MARKER_ENV_KEYS: tuple[str, ...] = (
+    "ANTIGRAVITY_AGENT",
+    "CLAUDECODE",
+    "CODEX_THREAD_ID",
+    "CODEX_SHELL",
 )
-DEFAULT_WORKTREES_ROOT = _env_path_or_default(
-    "CLAUDE_PAIR_WORKTREES_ROOT",
-    Path.home() / ".claude-pair" / "worktrees",
+RESERVED_GUARD_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PAIR_CALL_STACK",
+        "PAIR_MAX_DEPTH",
+        "PAIR_ORIGIN_HOST",
+        *HOST_MARKER_ENV_KEYS,
+    }
 )
-
-SKILL_ROOT = Path(__file__).resolve().parent.parent.parent
-SCRIPT_ENTRYPOINT = Path(__file__).resolve().parent.parent / "claude_run.py"
-SCHEMAS_DIR = SKILL_ROOT / "schemas"
-RECEIPT_PRESETS: dict[str, Path] = {
-    "review": SCHEMAS_DIR / "review-receipt.json",
-    "task": SCHEMAS_DIR / "task-receipt.json",
-}
-
-CANDIDATE_CLAUDE_BINS = (
-    "~/.local/bin/claude",
-    "/opt/homebrew/bin/claude",
-    "/usr/local/bin/claude",
-)
-
-_IMAGE_EXT_MIME: dict[str, str] = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".gif": "image/gif",
-    ".webp": "image/webp",
-}
 
 _RUN_DIR_RE = re.compile(r"^(\d{8}-\d{6})-[0-9a-f]{6,}$")
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -75,6 +50,253 @@ _WIN_RETRY_ERRNOS = frozenset({errno.EACCES, errno.EPERM})
 _WIN_RETRY_WINERRORS = frozenset({5, 32})
 _CMD_META_RE = re.compile(r'([()%!^"<>&| \t])')
 _CMD_UNSAFE_QUOTED_CHARS = frozenset(' \t&|<>^%!()')
+
+
+def _env_lookup(env: Mapping[str, str], key: str) -> str:
+    if key in env:
+        return str(env[key]).strip()
+    if sys.platform == "win32":
+        key_upper = key.upper()
+        for k, v in env.items():
+            if k.upper() == key_upper:
+                return str(v).strip()
+    return ""
+
+
+def _env_path_or_default(
+    env_var: str,
+    default: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    source = os.environ if env is None else env
+    raw = _env_lookup(source, env_var)
+    return Path(raw).expanduser().resolve() if raw else default.expanduser().resolve()
+
+
+def resolve_provider_root(
+    provider: str,
+    kind: str,
+    *,
+    explicit: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve the unified runs or worktrees root for a provider using canonical 5-level precedence.
+
+    Precedence (highest -> lowest):
+    1. Explicit CLI flag (`--runs-root` / `--worktrees-root`)
+    2. Provider-specific env var (`{PROVIDER}_PAIR_{RUNS|WORKTREES}_ROOT`)
+    3. Unified env var (`CLI_PAIR_{RUNS|WORKTREES}_ROOT` -> `<root>/<provider>`)
+    4. Unified home env var (`CLI_PAIR_HOME` -> `<home>/{runs|worktrees}/<provider>`)
+    5. Default (`~/.cli-pair/{runs|worktrees}/<provider>`)
+    """
+    if kind not in ("runs", "worktrees"):
+        raise ValueError(f"Unsupported root kind: {kind!r}")
+    prov = provider.strip().lower()
+    if not prov:
+        raise ValueError("Provider name must be non-empty.")
+
+    if explicit is not None and str(explicit).strip():
+        return Path(str(explicit)).expanduser().resolve()
+
+    source = os.environ if env is None else env
+    kind_upper = kind.upper()
+
+    prov_var = f"{prov.upper()}_PAIR_{kind_upper}_ROOT"
+    raw_prov = _env_lookup(source, prov_var)
+    if raw_prov:
+        return Path(raw_prov).expanduser().resolve()
+
+    unified_var = f"CLI_PAIR_{kind_upper}_ROOT"
+    raw_unified = _env_lookup(source, unified_var)
+    if raw_unified:
+        return (Path(raw_unified).expanduser() / prov).resolve()
+
+    raw_home = _env_lookup(source, "CLI_PAIR_HOME")
+    if raw_home:
+        return (Path(raw_home).expanduser() / kind / prov).resolve()
+
+    return (Path.home() / DEFAULT_CLI_PAIR_HOME_NAME / kind / prov).resolve()
+
+
+def resolve_provider_runs_root(
+    provider: str,
+    explicit: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    return resolve_provider_root(provider, "runs", explicit=explicit, env=env)
+
+
+def resolve_provider_worktrees_root(
+    provider: str,
+    explicit: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    return resolve_provider_root(provider, "worktrees", explicit=explicit, env=env)
+
+
+def legacy_provider_root(provider: str, kind: str) -> Path | None:
+    """Return the pre-monorepo legacy default root path for a provider, if one existed."""
+    prov = provider.strip().lower()
+    home = Path.home()
+    if prov == "codex":
+        if kind == "runs":
+            return (home / ".gemini" / "codex-pair-runs").resolve()
+        if kind == "worktrees":
+            return (home / ".gemini" / "codex-pair-worktrees").resolve()
+    elif prov == "claude":
+        if kind == "runs":
+            return (home / ".claude-pair" / "runs").resolve()
+        if kind == "worktrees":
+            return (home / ".claude-pair" / "worktrees").resolve()
+    return None
+
+
+def find_non_empty_legacy_root(
+    provider: str,
+    kind: str,
+    *,
+    active_root: Path | None = None,
+) -> Path | None:
+    """Return a non-empty legacy root path when it differs from `active_root` (read-only hint)."""
+    legacy = legacy_provider_root(provider, kind)
+    if legacy is None or not legacy.is_dir():
+        return None
+    if active_root is not None:
+        try:
+            if os.path.normcase(str(legacy.resolve())) == os.path.normcase(str(active_root.resolve())):
+                return None
+        except OSError:
+            pass
+    try:
+        if any(legacy.iterdir()):
+            return legacy
+    except OSError:
+        return None
+    return None
+
+
+def resolve_schemas_dir() -> Path:
+    """Locate the bundled `schemas/` directory in both monorepo and materialized `dist/` layouts."""
+    here = Path(__file__).resolve().parent
+    for candidate in (here.parent / "schemas", here.parent.parent / "schemas"):
+        if candidate.is_dir():
+            return candidate
+    return here.parent.parent / "schemas"
+
+
+def receipt_presets(schemas_dir: Path | None = None) -> dict[str, Path]:
+    base = schemas_dir if schemas_dir is not None else resolve_schemas_dir()
+    return {
+        "review": base / "review-receipt.json",
+        "task": base / "task-receipt.json",
+    }
+
+
+def detect_host_provider(env: Mapping[str, str] | None = None) -> str | None:
+    """Detect the top-level host CLI provider from environment markers in fixed precedence order."""
+    source = os.environ if env is None else env
+    if _env_lookup(source, "ANTIGRAVITY_AGENT"):
+        return "agy"
+    if _env_lookup(source, "CLAUDECODE"):
+        return "claude"
+    if _env_lookup(source, "CODEX_THREAD_ID") or _env_lookup(source, "CODEX_SHELL"):
+        return "codex"
+    return None
+
+
+def check_recursion_guard(
+    target: str,
+    *,
+    allow_nested: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Enforce hop-1 host self-detection and hop-2+ `PAIR_CALL_STACK` / `PAIR_MAX_DEPTH` guard.
+
+    Returns the updated call stack list (joined with `:` in `build_child_env`).
+    """
+    source = os.environ if env is None else env
+    clean_target = target.strip().lower()
+    if not clean_target:
+        raise ValueError("Target provider must be non-empty.")
+
+    raw_stack = _env_lookup(source, "PAIR_CALL_STACK")
+    stack = [entry.strip() for entry in raw_stack.split(":") if entry.strip()]
+    origin_host = _env_lookup(source, "PAIR_ORIGIN_HOST").lower()
+
+    if not stack:
+        detected = detect_host_provider(source)
+        if detected is not None:
+            if not allow_nested and detected == clean_target:
+                raise RuntimeError(
+                    f"Recursion guard blocked self-invocation of '{clean_target}': "
+                    f"detected top-level host '{detected}'. Pass --allow-nested to override."
+                )
+            return [detected, clean_target]
+        return [clean_target]
+
+    if not allow_nested:
+        if clean_target in stack:
+            raise RuntimeError(
+                f"Recursion guard blocked invoking '{clean_target}': "
+                f"already in PAIR_CALL_STACK ({':'.join(stack)}). "
+                "Pass --allow-nested to override."
+            )
+        raw_max_depth = _env_lookup(source, "PAIR_MAX_DEPTH")
+        max_depth = 1
+        if raw_max_depth:
+            try:
+                max_depth = max(1, int(raw_max_depth))
+            except ValueError:
+                max_depth = 1
+        delegated_depth = len(stack) - (1 if origin_host and stack[0] == origin_host else 0)
+        if delegated_depth >= max_depth:
+            raise RuntimeError(
+                f"Recursion guard blocked invoking '{clean_target}': "
+                f"PAIR_CALL_STACK depth {delegated_depth} reached PAIR_MAX_DEPTH ({max_depth}) "
+                f"[{':'.join(stack)}]. Pass --allow-nested or raise PAIR_MAX_DEPTH to override."
+            )
+
+    return [*stack, clean_target]
+
+
+def build_child_env(
+    new_stack: list[str],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build child CLI environment with all host markers scrubbed and `PAIR_CALL_STACK` updated."""
+    source = os.environ if env is None else env
+    child = dict(source)
+
+    # Strip all foreign/parent host markers so downstream hop-1 checks cannot be misled.
+    if sys.platform == "win32":
+        strip_upper = {k.upper() for k in HOST_MARKER_ENV_KEYS}
+        for key in [k for k in child if k.upper() in strip_upper]:
+            child.pop(key, None)
+    else:
+        for key in HOST_MARKER_ENV_KEYS:
+            child.pop(key, None)
+
+    clean_entries = [entry for entry in new_stack if entry]
+    child["PAIR_CALL_STACK"] = ":".join(clean_entries)
+
+    # Record PAIR_ORIGIN_HOST ONLY from genuine prior delegation or fresh hop-1 host detection;
+    # strip stale/crafted PAIR_ORIGIN_HOST when PAIR_CALL_STACK was empty so depth cannot be shaved.
+    raw_prev_stack = _env_lookup(source, "PAIR_CALL_STACK")
+    existing_origin = _env_lookup(source, "PAIR_ORIGIN_HOST").lower()
+    if raw_prev_stack and existing_origin:
+        child["PAIR_ORIGIN_HOST"] = existing_origin
+    else:
+        child.pop("PAIR_ORIGIN_HOST", None)
+        if not raw_prev_stack and len(clean_entries) >= 2:
+            detected = detect_host_provider(source)
+            if detected and clean_entries[0] == detected:
+                child["PAIR_ORIGIN_HOST"] = detected
+
+    return child
 
 
 def _windows_pathext() -> tuple[str, ...]:
@@ -213,8 +435,7 @@ def _is_run_dir(path: Path) -> bool:
     if _RUN_DIR_RE.match(path.name):
         return True
     return any(
-        (path / marker).exists()
-        for marker in ("meta.json", "live.json", "events.jsonl", "prompt.md")
+        (path / marker).exists() for marker in ("meta.json", "live.json", "events.jsonl", "prompt.md")
     )
 
 
@@ -252,85 +473,12 @@ def find_latest_run_dir(runs_root: Path, *, active_steerable_only: bool = False)
             live = _read_json_safe(d / "live.json")
             if (
                 live
-                and live.get("steerable")
+                and (live.get("steerable") or live.get("interruptible"))
                 and live.get("control_dir")
                 and _pid_alive(live.get("wrapper_pid"))
             ):
                 return d
     return dirs[0]
-
-
-def _windows_candidate_claude_bins() -> list[str]:
-    candidates: list[str] = []
-    user_profile = os.environ.get("USERPROFILE")
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    app_data = os.environ.get("APPDATA")
-    program_files = os.environ.get("ProgramFiles") or os.environ.get("PROGRAMFILES")
-    scoop_root = os.environ.get("SCOOP")
-
-    if user_profile:
-        up = Path(user_profile)
-        candidates.append(str(up / ".local" / "bin" / "claude.exe"))
-    if local_app_data:
-        lad = Path(local_app_data)
-        candidates.extend(
-            [
-                str(lad / "Programs" / "Claude" / "claude.exe"),
-                str(lad / "Programs" / "Anthropic" / "Claude" / "claude.exe"),
-                str(lad / "Microsoft" / "WinGet" / "Links" / "claude.exe"),
-            ]
-        )
-    if scoop_root:
-        candidates.append(str(Path(scoop_root) / "shims" / "claude.exe"))
-    if user_profile:
-        candidates.append(str(Path(user_profile) / "scoop" / "shims" / "claude.exe"))
-    if program_files:
-        candidates.append(str(Path(program_files) / "Claude" / "claude.exe"))
-    if app_data:
-        npm_dir = Path(app_data) / "npm"
-        candidates.extend([str(npm_dir / "claude.exe"), str(npm_dir / "claude.cmd")])
-    return candidates
-
-
-def _unwrap_windows_claude_exe(shim_path: Path) -> str:
-    """Resolve a Windows .cmd/.bat shim to its native claude.exe when available."""
-    if shim_path.suffix.lower() not in (".cmd", ".bat"):
-        return str(shim_path)
-    sibling_exe = shim_path.with_suffix(".exe")
-    if sibling_exe.is_file():
-        return str(sibling_exe)
-    if shim_path.name.lower() not in ("claude.cmd", "claude.bat"):
-        return str(shim_path)
-
-    machine = platform.machine().lower()
-    if machine in ("arm64", "aarch64"):
-        pkg_names = ("claude-code-win32-arm64", "claude-code-win32-x64")
-    else:
-        pkg_names = ("claude-code-win32-x64", "claude-code-win32-arm64")
-
-    parent = shim_path.parent
-    candidates = [
-        parent / "node_modules" / "@anthropic-ai" / "claude-code" / "claude.exe",
-        parent / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe",
-    ]
-    for pkg in pkg_names:
-        candidates.extend(
-            [
-                parent
-                / "node_modules"
-                / "@anthropic-ai"
-                / "claude-code"
-                / "node_modules"
-                / "@anthropic-ai"
-                / pkg
-                / "claude.exe",
-                parent / "node_modules" / "@anthropic-ai" / pkg / "claude.exe",
-            ]
-        )
-    for exe in candidates:
-        if exe.is_file():
-            return str(exe)
-    return str(shim_path)
 
 
 def _escape_cmd_meta_twice(match: re.Match[str]) -> str:
@@ -339,14 +487,11 @@ def _escape_cmd_meta_twice(match: re.Match[str]) -> str:
 
 
 def _quote_windows_cmd_arg(arg: str) -> str:
-    """Quote a single argument for invocation through `cmd.exe /d /s /c` into a .cmd/.bat shim.
-
-    Applies MSVC CRT quoting first, then double-escapes cmd.exe metacharacters when embedded
-    quotes combine with whitespace/metacharacters or when `%`, `!`, or `^` appear (since npm
-    shims forward `%*` through a second cmd.exe parse pass). Prefer native `claude.exe` when present.
-    """
+    """Quote a single argument for invocation through `cmd.exe /d /s /c` into a .cmd/.bat shim."""
     if "\r" in arg or "\n" in arg or "\0" in arg:
-        raise ValueError("Refusing to pass newline or NUL characters through a Windows .cmd/.bat shim.")
+        raise ValueError(
+            "Refusing to pass newline or NUL characters through a Windows .cmd/.bat shim."
+        )
     crt = subprocess.list2cmdline([arg])
     is_quoted = len(crt) >= 2 and crt[0] == '"' and crt[-1] == '"'
     if '"' not in arg and not any(ch in arg for ch in "%!^"):
@@ -373,46 +518,6 @@ def _format_command_for_display(cmd: list[str]) -> str:
     if sys.platform == "win32":
         return subprocess.list2cmdline(cmd)
     return shlex.join(cmd)
-
-
-def find_claude_bin(explicit_bin: str | None = None) -> str:
-    """Resolve the local Claude Code CLI executable path."""
-    if explicit_bin:
-        expanded = str(Path(explicit_bin).expanduser())
-        if _is_executable_file(expanded):
-            return expanded
-        raise FileNotFoundError(f"Specified --claude-bin is not an executable file: {expanded}")
-
-    env_bin = os.environ.get("CLAUDE_BIN")
-    if env_bin:
-        expanded = str(Path(env_bin).expanduser())
-        if _is_executable_file(expanded):
-            return expanded
-        raise FileNotFoundError(f"CLAUDE_BIN is not an executable file: {expanded}")
-
-    if sys.platform == "win32":
-        found_exe = shutil.which("claude.exe")
-        if found_exe:
-            return found_exe
-        found = shutil.which("claude")
-        if found and _is_executable_file(found):
-            return _unwrap_windows_claude_exe(Path(found))
-        for candidate in _windows_candidate_claude_bins():
-            if _is_executable_file(candidate):
-                return _unwrap_windows_claude_exe(Path(candidate))
-    else:
-        found = shutil.which("claude")
-        if found:
-            return found
-        for candidate in CANDIDATE_CLAUDE_BINS:
-            expanded = str(Path(candidate).expanduser())
-            if _is_executable_file(expanded):
-                return expanded
-
-    raise FileNotFoundError(
-        "Could not find `claude` CLI in PATH or standard macOS/Linux/Windows install locations "
-        "(~/.local/bin, Homebrew, WinGet, Scoop, or npm). Set --claude-bin or CLAUDE_BIN."
-    )
 
 
 def load_prompt(
@@ -446,121 +551,6 @@ def resolve_images(images: list[str] | None) -> list[Path]:
     return resolved
 
 
-def _detect_image_mime(raw: bytes, path: Path) -> str:
-    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if raw.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if raw.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-        return "image/webp"
-    ext_mime = _IMAGE_EXT_MIME.get(path.suffix.lower())
-    if ext_mime is not None:
-        return ext_mime
-    raise ValueError(
-        f"Unsupported image format for {path} (supported formats: PNG, JPEG, GIF, WebP)."
-    )
-
-
-def encode_image_to_content_block(path: Path) -> dict[str, Any]:
-    """Encode a local image file as an Anthropic base64 image content block."""
-    p = Path(path).expanduser()
-    if not p.is_file():
-        raise FileNotFoundError(f"Image file does not exist: {p}")
-    size = p.stat().st_size
-    if size > DEFAULT_MAX_IMAGE_BYTES:
-        raise ValueError(
-            f"Image file exceeds {DEFAULT_MAX_IMAGE_BYTES} byte limit ({size} bytes): {p}"
-        )
-    raw = p.read_bytes()
-    if len(raw) > DEFAULT_MAX_IMAGE_BYTES:
-        raise ValueError(
-            f"Image file exceeds {DEFAULT_MAX_IMAGE_BYTES} byte limit ({len(raw)} bytes): {p}"
-        )
-    mime = _detect_image_mime(raw, p)
-    b64 = base64.b64encode(raw).decode("ascii")
-    return {
-        "type": "image",
-        "source": {
-            "type": "base64",
-            "media_type": mime,
-            "data": b64,
-        },
-    }
-
-
-def build_user_message_payload(
-    text: str,
-    images: list[Path] | None = None,
-) -> dict[str, Any]:
-    """Build a Claude Code `stream-json` stdin user message payload."""
-    if not images:
-        return {
-            "type": "user",
-            "message": {
-                "role": "user",
-                "content": text,
-            },
-        }
-    content: list[dict[str, Any]] = [
-        {"type": "text", "text": text},
-        *(encode_image_to_content_block(Path(p)) for p in images),
-    ]
-    return {
-        "type": "user",
-        "message": {
-            "role": "user",
-            "content": content,
-        },
-    }
-
-
-def check_recursion_guard(
-    target: str = "claude",
-    *,
-    allow_nested: bool = False,
-) -> list[str]:
-    """Enforce PAIR_CALL_STACK / PAIR_MAX_DEPTH recursion limits and return the updated stack."""
-    clean_target = target.strip() or PROVIDER
-    raw_stack = os.environ.get("PAIR_CALL_STACK", "")
-    stack = [entry.strip() for entry in raw_stack.split(":") if entry.strip()]
-
-    if not allow_nested:
-        if clean_target in stack:
-            raise RuntimeError(
-                f"Recursion guard blocked invoking '{clean_target}': "
-                f"already in PAIR_CALL_STACK ({':'.join(stack)}). "
-                "Pass --allow-nested to override."
-            )
-        raw_max_depth = os.environ.get("PAIR_MAX_DEPTH", "").strip()
-        max_depth = 1
-        if raw_max_depth:
-            try:
-                max_depth = max(1, int(raw_max_depth))
-            except ValueError:
-                max_depth = 1
-        if len(stack) >= max_depth:
-            raise RuntimeError(
-                f"Recursion guard blocked invoking '{clean_target}': "
-                f"PAIR_CALL_STACK depth {len(stack)} reached PAIR_MAX_DEPTH ({max_depth}) "
-                f"[{':'.join(stack)}]. Pass --allow-nested or raise PAIR_MAX_DEPTH to override."
-            )
-
-    return [*stack, clean_target]
-
-
-def build_child_env(new_stack: list[str]) -> dict[str, str]:
-    """Create child process environment with CLAUDECODE stripped and PAIR_CALL_STACK updated."""
-    env = dict(os.environ)
-    env.pop("CLAUDECODE", None)
-    if sys.platform == "win32":
-        for key in [k for k in env if k.upper() == "CLAUDECODE"]:
-            env.pop(key, None)
-    env["PAIR_CALL_STACK"] = ":".join(entry for entry in new_stack if entry)
-    return env
-
-
 def truncate_utf8_bytes(text: str, max_bytes: int) -> str:
     """Truncate text safely to at most max_bytes UTF-8 bytes without splitting code points."""
     if max_bytes <= 0:
@@ -580,6 +570,17 @@ def tail_text(path: Path, max_chars: int = 3000) -> str:
     return "...(truncated)...\n" + data[-max_chars:].strip()
 
 
+def configure_utf8_stdio() -> None:
+    """Ensure stdout/stderr/stdin use UTF-8 with replacement on Windows consoles."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def _popen_process_group_kwargs() -> dict[str, Any]:
     """Return subprocess.Popen kwargs that place the child in its own process group."""
     if sys.platform == "win32":
@@ -589,6 +590,29 @@ def _popen_process_group_kwargs() -> dict[str, Any]:
             )
         }
     return {"start_new_session": True}
+
+
+def _signal_process_group_interrupt(proc: subprocess.Popen[Any]) -> None:
+    """Send a best-effort SIGINT (POSIX) or CTRL_BREAK_EVENT (Windows) to a child process group."""
+    if proc.poll() is not None:
+        return
+    if sys.platform == "win32":
+        ctrl_break = getattr(signal, "CTRL_BREAK_EVENT", None)
+        if ctrl_break is not None:
+            try:
+                os.kill(proc.pid, ctrl_break)
+                return
+            except (OSError, ValueError):
+                pass
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGINT)
+    except ProcessLookupError:
+        pass
 
 
 def _signal_process_group_graceful(proc: subprocess.Popen[Any]) -> None:
@@ -670,3 +694,33 @@ def _format_bytes(num_bytes: int) -> str:
             return f"{int(val)} {unit}" if unit == "B" else f"{val:.1f} {unit}"
         val /= 1024.0
     return f"{num_bytes} B"
+
+
+def send_control_command(
+    control_dir: Path,
+    payload: dict[str, Any],
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Send an atomic file-based control command (`status` / `steer` / `interrupt`) and wait for reply."""
+    req_id = uuid.uuid4().hex
+    req_path = control_dir / f"req-{req_id}.json"
+    resp_path = control_dir / f"resp-{req_id}.json"
+    _write_json_atomic(req_path, {"id": req_id, "expires_at": time.time() + timeout, **payload})
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if resp_path.exists():
+            data = _read_json_safe(resp_path)
+            try:
+                resp_path.unlink()
+            except OSError:
+                pass
+            if data is None:
+                raise RuntimeError(f"Malformed control response in {resp_path}")
+            return data
+        time.sleep(0.05)
+    try:
+        if req_path.exists():
+            req_path.unlink()
+    except OSError:
+        pass
+    raise TimeoutError(f"Timed out waiting for control response in {control_dir}")

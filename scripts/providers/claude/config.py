@@ -1,16 +1,29 @@
-"""Claude Code settings parsing, OS sandbox policy builder, and HTTPS network preflight."""
+"""Claude Code CLI discovery, settings/sandbox policy builder, and HTTPS network preflight."""
 
 from __future__ import annotations
 
 import copy
 import json
 import os
+import platform
+import shutil
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+from pair_core.common import RESERVED_GUARD_ENV_KEYS, _is_executable_file
+
+PROVIDER = "claude"
+DEFAULT_BACKEND = "print"
+
+CANDIDATE_CLAUDE_BINS: tuple[str, ...] = (
+    "~/.local/bin/claude",
+    "/opt/homebrew/bin/claude",
+    "/usr/local/bin/claude",
+)
 
 # Wrapper-managed worktrees replace Claude's built-in worktree tools; Chrome/browser MCP
 # servers are isolated by default via `--no-chrome` and `--strict-mcp-config` unless
@@ -57,8 +70,120 @@ _CLOUD_PROVIDER_ENV_FLAGS: tuple[str, ...] = (
 )
 
 _TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes"})
-RESERVED_GUARD_ENV_KEYS: frozenset[str] = frozenset({"PAIR_CALL_STACK", "PAIR_MAX_DEPTH", "CLAUDECODE"})
 _DEFAULT_ANTHROPIC_TARGET = "https://api.anthropic.com/v1/messages"
+
+
+def _windows_candidate_claude_bins() -> list[str]:
+    candidates: list[str] = []
+    user_profile = os.environ.get("USERPROFILE")
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    app_data = os.environ.get("APPDATA")
+    program_files = os.environ.get("ProgramFiles") or os.environ.get("PROGRAMFILES")
+    scoop_root = os.environ.get("SCOOP")
+
+    if user_profile:
+        up = Path(user_profile)
+        candidates.append(str(up / ".local" / "bin" / "claude.exe"))
+    if local_app_data:
+        lad = Path(local_app_data)
+        candidates.extend(
+            [
+                str(lad / "Programs" / "Claude" / "claude.exe"),
+                str(lad / "Programs" / "Anthropic" / "Claude" / "claude.exe"),
+                str(lad / "Microsoft" / "WinGet" / "Links" / "claude.exe"),
+            ]
+        )
+    if scoop_root:
+        candidates.append(str(Path(scoop_root) / "shims" / "claude.exe"))
+    if user_profile:
+        candidates.append(str(Path(user_profile) / "scoop" / "shims" / "claude.exe"))
+    if program_files:
+        candidates.append(str(Path(program_files) / "Claude" / "claude.exe"))
+    if app_data:
+        npm_dir = Path(app_data) / "npm"
+        candidates.extend([str(npm_dir / "claude.exe"), str(npm_dir / "claude.cmd")])
+    return candidates
+
+
+def _unwrap_windows_claude_exe(shim_path: Path) -> str:
+    """Resolve a Windows .cmd/.bat shim to its native claude.exe when available."""
+    if shim_path.suffix.lower() not in (".cmd", ".bat"):
+        return str(shim_path)
+    sibling_exe = shim_path.with_suffix(".exe")
+    if sibling_exe.is_file():
+        return str(sibling_exe)
+    if shim_path.name.lower() not in ("claude.cmd", "claude.bat"):
+        return str(shim_path)
+
+    machine = platform.machine().lower()
+    if machine in ("arm64", "aarch64"):
+        pkg_names = ("claude-code-win32-arm64", "claude-code-win32-x64")
+    else:
+        pkg_names = ("claude-code-win32-x64", "claude-code-win32-arm64")
+
+    parent = shim_path.parent
+    candidates = [
+        parent / "node_modules" / "@anthropic-ai" / "claude-code" / "claude.exe",
+        parent / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe",
+    ]
+    for pkg in pkg_names:
+        candidates.extend(
+            [
+                parent
+                / "node_modules"
+                / "@anthropic-ai"
+                / "claude-code"
+                / "node_modules"
+                / "@anthropic-ai"
+                / pkg
+                / "claude.exe",
+                parent / "node_modules" / "@anthropic-ai" / pkg / "claude.exe",
+            ]
+        )
+    for exe in candidates:
+        if exe.is_file():
+            return str(exe)
+    return str(shim_path)
+
+
+def find_claude_bin(explicit_bin: str | None = None) -> str:
+    """Resolve the local Claude Code CLI executable path."""
+    if explicit_bin:
+        expanded = str(Path(explicit_bin).expanduser())
+        if _is_executable_file(expanded):
+            return expanded
+        raise FileNotFoundError(f"Specified --claude-bin is not an executable file: {expanded}")
+
+    env_bin = os.environ.get("CLAUDE_BIN")
+    if env_bin:
+        expanded = str(Path(env_bin).expanduser())
+        if _is_executable_file(expanded):
+            return expanded
+        raise FileNotFoundError(f"CLAUDE_BIN is not an executable file: {expanded}")
+
+    if sys.platform == "win32":
+        found_exe = shutil.which("claude.exe")
+        if found_exe:
+            return found_exe
+        found = shutil.which("claude")
+        if found and _is_executable_file(found):
+            return _unwrap_windows_claude_exe(Path(found))
+        for candidate in _windows_candidate_claude_bins():
+            if _is_executable_file(candidate):
+                return _unwrap_windows_claude_exe(Path(candidate))
+    else:
+        found = shutil.which("claude")
+        if found:
+            return found
+        for candidate in CANDIDATE_CLAUDE_BINS:
+            expanded = str(Path(candidate).expanduser())
+            if _is_executable_file(expanded):
+                return expanded
+
+    raise FileNotFoundError(
+        "Could not find `claude` CLI in PATH or standard macOS/Linux/Windows install locations "
+        "(~/.local/bin, Homebrew, WinGet, Scoop, or npm). Set --claude-bin or CLAUDE_BIN."
+    )
 
 
 def _is_truthy(val: Any) -> bool:
@@ -175,7 +300,7 @@ def _validate_user_settings_against_policy(
     mode: str,
     sandbox_base: dict[str, Any] | None,
 ) -> None:
-    """Reject explicit `--settings` overrides that weaken wrapper sandbox or recursion-guard env."""
+    """Reject explicit `--settings` overrides that weaken wrapper sandbox or reserved guard env keys."""
     env_tbl = parsed_user.get("env")
     if isinstance(env_tbl, dict):
         for k in env_tbl:
@@ -252,8 +377,8 @@ def build_effective_settings(
     - `read-only`: enables OS sandbox denying writes inside `cwd` and disabling Bash auto-allow.
     - `full-access`: applies no forced sandbox override.
 
-    Wrapper-owned sandbox keys and recursion-guard env vars (`PAIR_CALL_STACK`, `PAIR_MAX_DEPTH`,
-    `CLAUDECODE`) are authoritative and cannot be weakened via `--settings`.
+    Wrapper-owned sandbox keys and all 7 reserved guard env keys (`RESERVED_GUARD_ENV_KEYS`)
+    are authoritative and cannot be weakened or spoofed via `--settings`.
     """
     if mode not in ("workspace-write", "read-only", "full-access"):
         raise ValueError(f"Unsupported mode: {mode}")

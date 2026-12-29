@@ -12,35 +12,41 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .common import (
-    DEFAULT_RUNS_ROOT,
-    DEFAULT_WORKTREES_ROOT,
-    PROVIDER,
+from pair_core.common import (
     _format_command_for_display,
     _write_json_atomic,
     build_child_env,
     check_recursion_guard,
-    find_claude_bin,
     load_prompt,
     resolve_images,
+    resolve_provider_runs_root,
+    resolve_provider_worktrees_root,
     tail_text,
     truncate_utf8_bytes,
 )
-from .config import build_effective_settings, preflight_network_check
-from .git_ops import (
-    collect_git_diff_summary,
+from pair_core.contract import ExitCode, normalize_meta_fields, status_to_exit_code
+from pair_core.git_ops import (
     create_managed_worktree,
+    format_git_diff_summary,
     git_repo_root,
     git_rev_parse_head,
     remove_managed_worktree,
+    summarize_git_diff,
 )
-from .print_backend import build_command, run_print_backend
-from .receipts import (
-    extract_receipt_json,
-    ground_review_receipt,
+from pair_core.receipts import (
+    ground_review_findings,
+    parse_json_payload,
     resolve_output_schema,
     validate_json_schema,
 )
+
+from .config import (
+    PROVIDER,
+    build_effective_settings,
+    find_claude_bin,
+    preflight_network_check,
+)
+from .print_backend import build_command, run_print_backend
 from .stream_backend import run_stream_backend
 
 
@@ -63,10 +69,27 @@ def _validate_run_args(args: argparse.Namespace, cwd: Path) -> None:
         if repo_root is None:
             raise ValueError(f"--worktree requires --cwd to be inside a Git repository: {cwd}")
         if not git_rev_parse_head(repo_root):
-            raise ValueError(f"--worktree requires at least one commit (HEAD) in Git repository: {repo_root}")
+            raise ValueError(
+                f"--worktree requires at least one commit (HEAD) in Git repository: {repo_root}"
+            )
 
 
-def run_claude(args: argparse.Namespace) -> int:
+def _is_clean_git_summary(summary: dict[str, Any] | None) -> bool:
+    """Return True only when Git summary positively proves the worktree is clean and unmoved."""
+    return bool(
+        isinstance(summary, dict)
+        and summary.get("is_git_repo")
+        and not summary.get("has_changes")
+        and not summary.get("head_changed")
+    )
+
+
+def run_execution(
+    args: argparse.Namespace,
+    *,
+    entrypoint: Path | None = None,
+    prefix_args: tuple[str, ...] = (),
+) -> int:
     """Orchestrate a `start`, `resume`, or `fork` Claude Code CLI delegation run."""
     allow_nested = bool(getattr(args, "allow_nested", False))
     new_stack = check_recursion_guard(PROVIDER, allow_nested=allow_nested)
@@ -75,6 +98,8 @@ def run_claude(args: argparse.Namespace) -> int:
     raw_max_depth = os.environ.get("PAIR_MAX_DEPTH", "").strip()
     if raw_max_depth:
         guard_env["PAIR_MAX_DEPTH"] = raw_max_depth
+    if child_env.get("PAIR_ORIGIN_HOST"):
+        guard_env["PAIR_ORIGIN_HOST"] = child_env["PAIR_ORIGIN_HOST"]
 
     claude_bin = find_claude_bin(args.claude_bin)
     cwd = Path(args.cwd).expanduser().resolve()
@@ -83,7 +108,7 @@ def run_claude(args: argparse.Namespace) -> int:
 
     _validate_run_args(args, cwd)
 
-    schema_path, schema_obj = resolve_output_schema(args.output_schema, args.receipt)
+    schema_path, schema_obj = resolve_output_schema(args.receipt, args.output_schema)
     images = resolve_images(getattr(args, "image", None))
     extra_dirs = (
         [Path(d).expanduser().resolve() for d in (getattr(args, "add_dir", None) or [])]
@@ -96,7 +121,8 @@ def run_claude(args: argparse.Namespace) -> int:
     no_native_json_schema = bool(getattr(args, "no_native_json_schema", False))
     user_settings_arg = getattr(args, "settings", None)
     idle_timeout = float(getattr(args, "idle_timeout", 0.0) or 0.0)
-    worktrees_root = Path(getattr(args, "worktrees_root", None) or DEFAULT_WORKTREES_ROOT).expanduser().resolve()
+    runs_root = resolve_provider_runs_root(PROVIDER, getattr(args, "runs_root", None))
+    worktrees_root = resolve_provider_worktrees_root(PROVIDER, getattr(args, "worktrees_root", None))
 
     prompt_text = load_prompt(
         args.prompt,
@@ -108,6 +134,7 @@ def run_claude(args: argparse.Namespace) -> int:
 
     model_label = args.model or "default (~/.claude/settings.json)"
     effort_label = args.effort or "default"
+    err_prog = entrypoint.name if entrypoint is not None else "claude_run.py"
 
     if args.dry_run:
         planned_cwd = cwd
@@ -156,7 +183,10 @@ def run_claude(args: argparse.Namespace) -> int:
         if getattr(args, "max_budget_usd", None) is not None:
             print(f"max_budget_usd: ${float(args.max_budget_usd):g}")
         print(f"trust: {'enabled (user,project,local)' if trust else 'isolated (user only)'}")
-        print(f"desktop_isolation: {'disabled (--allow-desktop)' if allow_desktop else 'enabled (--no-chrome --strict-mcp-config)'}")
+        print(
+            "desktop_isolation: "
+            f"{'disabled (--allow-desktop)' if allow_desktop else 'enabled (--no-chrome --strict-mcp-config)'}"
+        )
         if no_sandbox:
             print("os_sandbox: disabled (--no-sandbox)")
         elif sys.platform == "win32" and args.mode in ("workspace-write", "read-only"):
@@ -172,12 +202,16 @@ def run_claude(args: argparse.Namespace) -> int:
         if idle_timeout > 0:
             print(f"idle_timeout: {idle_timeout:g}s")
         if schema_path is not None:
-            schema_mode = "report-text-only (--no-native-json-schema)" if no_native_json_schema else "native --json-schema"
+            schema_mode = (
+                "report-text-only (--no-native-json-schema)"
+                if no_native_json_schema
+                else "native --json-schema"
+            )
             print(f"output_schema: {schema_path} ({schema_mode})")
         print(f"preflight: {'disabled' if args.no_preflight else 'enabled'}")
         print(f"watch_terminal: {'enabled (Terminal.app)' if args.watch_terminal else 'disabled'}")
         print(f"command: {_format_command_for_display(cmd)}")
-        return 0
+        return int(ExitCode.OK)
 
     # Validate `--settings` early before preflight or creating any directories/worktrees
     build_effective_settings(
@@ -193,19 +227,19 @@ def run_claude(args: argparse.Namespace) -> int:
         ok, detail = preflight_network_check(settings_arg=user_settings_arg)
         if not ok:
             print(
-                f"claude_run.py preflight failed: {detail}. "
+                f"{err_prog} preflight failed: {detail}. "
                 "Aborting before launching claude to prevent orphan sessions or duplicate prompts. "
                 "Use --no-preflight to bypass.",
                 file=sys.stderr,
             )
-            return 3
+            return int(ExitCode.NETWORK_ERROR)
 
     ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     job_id = uuid.uuid4().hex[:8]
     run_dir = (
         Path(args.run_dir).expanduser().resolve()
         if args.run_dir
-        else (DEFAULT_RUNS_ROOT.expanduser().resolve() / f"{ts}-{job_id}")
+        else (runs_root / f"{ts}-{job_id}")
     )
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -240,6 +274,8 @@ def run_claude(args: argparse.Namespace) -> int:
 
     start_time = time.monotonic()
     display_cmd = ""
+    effective_settings: dict[str, Any] | None = None
+    effective_settings_path: Path | None = None
     try:
         effective_settings = build_effective_settings(
             args.mode,
@@ -249,7 +285,6 @@ def run_claude(args: argparse.Namespace) -> int:
             disable_sandbox=no_sandbox,
             guard_env=guard_env,
         )
-        effective_settings_path: Path | None = None
         effective_settings_arg: str | None = None
         if effective_settings is not None:
             effective_settings_path = run_dir / "effective_settings.json"
@@ -289,6 +324,8 @@ def run_claude(args: argparse.Namespace) -> int:
                 images=images,
                 child_env=child_env,
                 live_extra=live_extra,
+                entrypoint=entrypoint,
+                prefix_args=prefix_args,
             )
         else:
             state = run_print_backend(
@@ -304,66 +341,69 @@ def run_claude(args: argparse.Namespace) -> int:
                 images=images,
                 child_env=child_env,
                 live_extra=live_extra,
+                entrypoint=entrypoint,
+                prefix_args=prefix_args,
             )
     except Exception as exc:
         elapsed = round(time.monotonic() - start_time, 2)
         setup_diff: dict[str, Any] | None = None
         if worktree_managed and worktree_repo_root and worktree_path:
-            setup_diff = collect_git_diff_summary(Path(worktree_path), base_head=pre_head)
-            if setup_diff is not None and not setup_diff["dirty"] and not setup_diff["head_changed"]:
+            setup_diff = summarize_git_diff(Path(worktree_path), pre_head=pre_head)
+            if _is_clean_git_summary(setup_diff):
                 worktree_cleaned = remove_managed_worktree(worktree_repo_root, worktree_path)
         _write_json_atomic(
             meta_path,
-            {
-                "provider": PROVIDER,
-                "action": args.action,
-                "backend": args.backend,
-                "status": "setup_error",
-                "exit_code": 2,
-                "error": str(exc),
-                "claude_bin": claude_bin,
-                "mode": args.mode,
-                "cwd": str(cwd),
-                "effective_cwd": str(effective_cwd),
-                "worktree": bool(args.worktree),
-                "worktree_managed": worktree_managed,
-                "worktree_cleaned": worktree_cleaned,
-                "worktree_repo_root": worktree_repo_root,
-                "worktree_path": worktree_path,
-                "worktree_head": worktree_head,
-                "base_head": pre_head,
-                "diff_summary": setup_diff,
-                "command": display_cmd,
-                "elapsed_seconds": elapsed,
-                "run_dir": str(run_dir),
-                "prompt_path": str(prompt_path),
-                "report_path": str(report_path),
-                "events_path": str(events_path),
-                "stderr_path": str(stderr_path),
-            },
+            normalize_meta_fields(
+                {
+                    "provider": PROVIDER,
+                    "action": args.action,
+                    "backend": args.backend,
+                    "status": "setup_error",
+                    "exit_code": int(ExitCode.USAGE_OR_GUARD),
+                    "error": str(exc),
+                    "claude_bin": claude_bin,
+                    "mode": args.mode,
+                    "cwd": str(cwd),
+                    "effective_cwd": str(effective_cwd),
+                    "worktree": bool(args.worktree),
+                    "worktree_managed": worktree_managed,
+                    "worktree_cleaned": worktree_cleaned,
+                    "worktree_repo_root": worktree_repo_root,
+                    "worktree_path": worktree_path,
+                    "worktree_head": worktree_head,
+                    "base_head": pre_head,
+                    "diff_summary": setup_diff,
+                    "command": display_cmd,
+                    "elapsed_seconds": elapsed,
+                    "run_dir": str(run_dir),
+                    "prompt_path": str(prompt_path),
+                    "report_path": str(report_path),
+                    "events_path": str(events_path),
+                    "stderr_path": str(stderr_path),
+                },
+                provider=PROVIDER,
+            ),
         )
         raise
 
     elapsed = round(time.monotonic() - start_time, 2)
-    status = state["status"]
-    exit_code = state["exit_code"]
+    status = str(state["status"])
+    exit_code = status_to_exit_code(status)
     report_text = state["report_text"]
     err_tail = tail_text(stderr_path)
 
     diff_summary: dict[str, Any] | None = None
     if args.mode != "read-only" or args.worktree:
         diff_target = Path(worktree_path) if worktree_path else effective_cwd
-        diff_summary = collect_git_diff_summary(diff_target, base_head=pre_head)
+        diff_summary = summarize_git_diff(diff_target, pre_head=pre_head)
 
-    # Auto-clean an unused, explicitly clean managed worktree on immediate startup network failure
+    # Auto-clean an unused, positively clean managed worktree on immediate startup network failure
     if (
         worktree_managed
         and worktree_repo_root
         and worktree_path
         and status == "network_error"
-        and diff_summary is not None
-        and not diff_summary["dirty"]
-        and not diff_summary["head_changed"]
+        and _is_clean_git_summary(diff_summary)
     ):
         worktree_cleaned = remove_managed_worktree(worktree_repo_root, worktree_path)
 
@@ -374,7 +414,7 @@ def run_claude(args: argparse.Namespace) -> int:
     if schema_path is not None and schema_obj is not None:
         parsed = state.get("structured_output")
         if parsed is None:
-            parsed = extract_receipt_json(report_text)
+            parsed, _ = parse_json_payload(report_text)
         if parsed is None:
             receipt_valid = False
             receipt_errors = ["Could not parse JSON from structured_output or final report."]
@@ -387,7 +427,15 @@ def run_claude(args: argparse.Namespace) -> int:
                 )
                 receipt_valid = True
                 saved_receipt_path = str(receipt_path)
-                grounding = ground_review_receipt(parsed, effective_cwd)
+                if isinstance(parsed, dict) and isinstance(parsed.get("findings"), list):
+                    raw_grounding = ground_review_findings(parsed, effective_cwd)
+                    g_warnings = list(raw_grounding.get("warnings") or [])
+                    grounding = {
+                        "checked_findings": int(raw_grounding.get("checked_findings", 0)),
+                        "deleted_in_tree": int(raw_grounding.get("deleted_in_tree", 0)),
+                        "passed": len(g_warnings) == 0,
+                        "warnings": g_warnings,
+                    }
             else:
                 receipt_valid = False
 
@@ -398,77 +446,94 @@ def run_claude(args: argparse.Namespace) -> int:
     sandbox_enabled = init_meta.get("sandbox_enabled")
     mcp_servers = init_meta.get("mcp_servers")
     tools_count = init_meta.get("tools_count")
-    permission_denials = state.get("permission_denials") or []
+    raw_denials = state.get("permission_denials")
+    permission_denials: list[Any] = list(raw_denials) if isinstance(raw_denials, list) else []
     session_id = state.get("session_id")
 
-    meta: dict[str, Any] = {
-        "provider": PROVIDER,
-        "action": args.action,
-        "backend": args.backend,
-        "status": status,
-        "exit_code": exit_code,
-        "timed_out": state["timed_out"],
-        "idle_timed_out": state.get("idle_timed_out", False),
-        "idle_timeout_seconds": idle_timeout if idle_timeout > 0 else None,
-        "interrupted": state["interrupted"],
-        "network_aborted": state["network_aborted"],
-        "claude_bin": claude_bin,
-        "claude_code_version": claude_code_version,
-        "mode": args.mode,
-        "model": args.model,
-        "effective_model": effective_model,
-        "effort": args.effort,
-        "fallback_model": getattr(args, "fallback_model", None),
-        "max_budget_usd": getattr(args, "max_budget_usd", None),
-        "effective_permission_mode": effective_permission_mode,
-        "sandbox_enabled": sandbox_enabled,
-        "no_sandbox": no_sandbox,
-        "trust": trust,
-        "allow_desktop": allow_desktop,
-        "allow_nested": allow_nested,
-        "ephemeral": bool(getattr(args, "ephemeral", False)),
-        "no_native_json_schema": no_native_json_schema,
-        "mcp_config": list(getattr(args, "mcp_config", None) or []),
-        "mcp_servers": mcp_servers,
-        "tools_count": tools_count,
-        "allowed_tools": list(getattr(args, "allowed_tools", None) or []),
-        "disallowed_tools": list(getattr(args, "disallowed_tools", None) or []),
-        "effective_settings_path": str(effective_settings_path) if effective_settings_path else None,
-        "images": [str(p) for p in images],
-        "cwd": str(cwd),
-        "effective_cwd": str(effective_cwd),
-        "worktree": bool(args.worktree),
-        "worktree_managed": worktree_managed,
-        "worktree_cleaned": worktree_cleaned,
-        "worktree_repo_root": worktree_repo_root,
-        "worktree_path": worktree_path,
-        "worktree_head": worktree_head,
-        "base_head": pre_head,
-        "source_session_id": state.get("source_session_id"),
-        "session_id": session_id,
-        "thread_id": session_id,
-        "steers_sent": state.get("steers_sent", 0),
-        "num_turns": state.get("num_turns"),
-        "total_cost_usd": state.get("total_cost_usd"),
-        "permission_denials": permission_denials,
-        "watch_script": str(state["watch_script"]) if state.get("watch_script") else None,
-        "elapsed_seconds": elapsed,
-        "events_count": state["events_count"],
-        "usage": state["usage"],
-        "output_schema": str(schema_path) if schema_path else None,
-        "receipt_valid": receipt_valid,
-        "receipt_errors": receipt_errors,
-        "receipt_path": saved_receipt_path,
-        "grounding": grounding,
-        "diff_summary": diff_summary,
-        "command": display_cmd,
-        "run_dir": str(run_dir),
-        "prompt_path": str(prompt_path),
-        "report_path": str(report_path),
-        "events_path": str(events_path),
-        "stderr_path": str(stderr_path),
-        "report_bytes": len(report_text.encode("utf-8")),
-    }
+    sandbox_requested = bool(
+        effective_settings
+        and isinstance(effective_settings.get("sandbox"), dict)
+        and effective_settings["sandbox"].get("enabled")
+    )
+    sandbox_degraded = bool(
+        args.mode in ("workspace-write", "read-only")
+        and not no_sandbox
+        and (sys.platform == "win32" or (sandbox_requested and sandbox_enabled is False))
+    )
+
+    meta: dict[str, Any] = normalize_meta_fields(
+        {
+            "provider": PROVIDER,
+            "action": args.action,
+            "backend": args.backend,
+            "status": status,
+            "exit_code": exit_code,
+            "timed_out": state["timed_out"],
+            "idle_timed_out": state.get("idle_timed_out", False),
+            "idle_timeout_seconds": idle_timeout if idle_timeout > 0 else None,
+            "interrupted": state["interrupted"],
+            "network_aborted": state["network_aborted"],
+            "claude_bin": claude_bin,
+            "claude_code_version": claude_code_version,
+            "mode": args.mode,
+            "model": args.model,
+            "effective_model": effective_model,
+            "effort": args.effort,
+            "fallback_model": getattr(args, "fallback_model", None),
+            "max_budget_usd": getattr(args, "max_budget_usd", None),
+            "effective_permission_mode": effective_permission_mode,
+            "sandbox_enabled": sandbox_enabled,
+            "sandbox_degraded": sandbox_degraded,
+            "no_sandbox": no_sandbox,
+            "trust": trust,
+            "allow_desktop": allow_desktop,
+            "allow_nested": allow_nested,
+            "ephemeral": bool(getattr(args, "ephemeral", False)),
+            "ephemeral_cleanup_ok": None,
+            "no_native_json_schema": no_native_json_schema,
+            "mcp_config": list(getattr(args, "mcp_config", None) or []),
+            "mcp_servers": mcp_servers,
+            "tools_count": tools_count,
+            "allowed_tools": list(getattr(args, "allowed_tools", None) or []),
+            "disallowed_tools": list(getattr(args, "disallowed_tools", None) or []),
+            "effective_settings_path": str(effective_settings_path) if effective_settings_path else None,
+            "images": [str(p) for p in images],
+            "cwd": str(cwd),
+            "effective_cwd": str(effective_cwd),
+            "worktree": bool(args.worktree),
+            "worktree_managed": worktree_managed,
+            "worktree_cleaned": worktree_cleaned,
+            "worktree_repo_root": worktree_repo_root,
+            "worktree_path": worktree_path,
+            "worktree_head": worktree_head,
+            "base_head": pre_head,
+            "source_session_id": state.get("source_session_id"),
+            "session_id": session_id,
+            "thread_id": session_id,
+            "steers_sent": state.get("steers_sent", 0),
+            "num_turns": state.get("num_turns"),
+            "total_cost_usd": state.get("total_cost_usd"),
+            "permission_denials": permission_denials,
+            "watch_script": str(state["watch_script"]) if state.get("watch_script") else None,
+            "elapsed_seconds": elapsed,
+            "events_count": state["events_count"],
+            "usage": state["usage"],
+            "output_schema": str(schema_path) if schema_path else None,
+            "receipt_valid": receipt_valid,
+            "receipt_errors": receipt_errors,
+            "receipt_path": saved_receipt_path,
+            "grounding": grounding,
+            "diff_summary": diff_summary,
+            "command": display_cmd,
+            "run_dir": str(run_dir),
+            "prompt_path": str(prompt_path),
+            "report_path": str(report_path),
+            "events_path": str(events_path),
+            "stderr_path": str(stderr_path),
+            "report_bytes": len(report_text.encode("utf-8")),
+        },
+        provider=PROVIDER,
+    )
     _write_json_atomic(meta_path, meta)
 
     print("=== CLAUDE RUN COMPLETE ===")
@@ -490,6 +555,8 @@ def run_claude(args: argparse.Namespace) -> int:
         print(f"effective_permission_mode: {effective_permission_mode}")
     if isinstance(sandbox_enabled, bool):
         print(f"sandbox_enabled: {sandbox_enabled}")
+    if sandbox_degraded:
+        print("sandbox_degraded: True")
     if trust:
         print("trust: enabled")
     if allow_desktop:
@@ -517,6 +584,14 @@ def run_claude(args: argparse.Namespace) -> int:
         print(f"usage: {json.dumps(state['usage'], ensure_ascii=False)}")
     if permission_denials:
         print(f"permission_denials: {len(permission_denials)}")
+        denied_names = [
+            str(d.get("tool_name") or d.get("tool") or d.get("name"))
+            for d in permission_denials
+            if isinstance(d, dict) and (d.get("tool_name") or d.get("tool") or d.get("name"))
+        ]
+        if denied_names:
+            unique_names = list(dict.fromkeys(denied_names))
+            print(f"permission_denial_tools: {', '.join(unique_names[:10])}")
     if schema_path is not None:
         print(f"output_schema: {schema_path} (receipt_valid={receipt_valid})")
     if receipt_errors:
@@ -541,26 +616,15 @@ def run_claude(args: argparse.Namespace) -> int:
     print(f"events_path: {events_path}")
     print(f"stderr_path: {stderr_path}")
 
-    if diff_summary is not None and (diff_summary["dirty"] or diff_summary["head_changed"] or args.worktree):
-        print("")
-        print("=== GIT DIFF SUMMARY ===")
-        print(
-            f"dirty: {diff_summary['dirty']} "
-            f"(tracked={diff_summary['tracked_count']}, untracked={diff_summary['untracked_count']}, "
-            f"head_changed={diff_summary['head_changed']})"
-        )
-        if diff_summary["head_changed"]:
-            print(f"head: {pre_head} -> {diff_summary['head']}")
-        if diff_summary["status_lines"]:
-            for sline in diff_summary["status_lines"]:
-                print(f"  {sline}")
-            if diff_summary["status_truncated"]:
-                print(f"  ... (+{diff_summary['status_truncated']} more files)")
-        if diff_summary["diff_stat"]:
-            print(diff_summary["diff_stat"])
-        if diff_summary["commit_stat"]:
-            print("[committed vs base_head]")
-            print(diff_summary["commit_stat"])
+    if (
+        isinstance(diff_summary, dict)
+        and diff_summary.get("is_git_repo")
+        and (diff_summary.get("has_changes") or diff_summary.get("head_changed") or args.worktree)
+    ):
+        formatted_diff = format_git_diff_summary(diff_summary)
+        if formatted_diff:
+            print("")
+            print(formatted_diff)
 
     print("")
     print("=== CLAUDE REPORT ===")
@@ -588,12 +652,7 @@ def run_claude(args: argparse.Namespace) -> int:
             print("=== ERROR EVENTS ===")
             print(json.dumps(state["error_events"][-3:], ensure_ascii=False, indent=2))
 
-    if status == "ok":
-        return 0
-    if status == "network_error":
-        return 3
-    if status == "interrupted":
-        return 5
-    if status in ("timeout", "idle_timeout"):
-        return 1
-    return exit_code if isinstance(exit_code, int) and 0 < exit_code <= 255 else 1
+    return exit_code
+
+
+run_claude = run_execution

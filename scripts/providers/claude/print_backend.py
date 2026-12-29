@@ -12,16 +12,17 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .common import (
-    PROVIDER,
+from pair_core.common import (
     _popen_process_group_kwargs,
     _prepare_popen_command,
     _terminate_process_group,
     _write_json_atomic,
-    build_user_message_payload,
 )
+from pair_core.contract import ExitCode
+
 from .config import (
     HEADLESS_BLOCKED_TOOLS,
+    PROVIDER,
     READ_ONLY_ALLOWED_TOOLS,
     READ_ONLY_DISALLOWED_TOOLS,
 )
@@ -31,6 +32,7 @@ from .events import (
     extract_session_id,
     launch_watch_terminal,
 )
+from .media import build_user_message_payload
 
 _STARTUP_NETWORK_ERROR_TOKENS: tuple[str, ...] = (
     "econnrefused",
@@ -205,6 +207,8 @@ def run_print_backend(
     images: list[Path] | None = None,
     child_env: dict[str, str] | None = None,
     live_extra: dict[str, Any] | None = None,
+    entrypoint: Path | None = None,
+    prefix_args: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Execute a single-turn `claude -p --output-format stream-json --verbose` run."""
     img_list = list(images or [])
@@ -274,6 +278,7 @@ def run_print_backend(
             "action": args.action,
             "backend": "print",
             "steerable": False,
+            "interruptible": False,
             "control_dir": None,
             "mode": args.mode,
             "cwd": str(cwd),
@@ -287,7 +292,12 @@ def run_print_backend(
         _write_json_atomic(live_path, live_payload)
 
         if args.watch_terminal:
-            state["watch_script"] = launch_watch_terminal(run_dir, cwd)
+            state["watch_script"] = launch_watch_terminal(
+                run_dir,
+                cwd,
+                entrypoint=entrypoint,
+                prefix_args=prefix_args,
+            )
 
         def consume_stdout() -> None:
             nonlocal result_seen, result_is_error, got_meaningful_event, startup_network_errors
@@ -453,19 +463,19 @@ def run_print_backend(
     if state["network_aborted"] or startup_net_failure:
         state["network_aborted"] = True
         state["status"] = "network_error"
-        state["exit_code"] = 3
+        state["exit_code"] = int(ExitCode.NETWORK_ERROR)
     elif state["idle_timed_out"]:
         state["status"] = "idle_timeout"
-        state["exit_code"] = 1
+        state["exit_code"] = int(ExitCode.ERROR)
     elif state["timed_out"]:
         state["status"] = "timeout"
-        state["exit_code"] = 1
+        state["exit_code"] = int(ExitCode.ERROR)
     elif state["exit_code"] == 0 and result_seen and not result_is_error:
         state["status"] = "ok"
+        state["exit_code"] = int(ExitCode.OK)
     else:
         state["status"] = "error"
-        if state["exit_code"] in (None, 0):
-            state["exit_code"] = 1
+        state["exit_code"] = int(ExitCode.ERROR)
 
     report_text, ev_structured = extract_result_payload(events_path)
     if state["structured_output"] is None and ev_structured is not None:

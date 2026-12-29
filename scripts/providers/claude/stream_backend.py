@@ -1,4 +1,4 @@
-"""Persistent bidirectional `stream-json` backend with local atomic control channel."""
+"""Persistent bidirectional Claude `stream-json` backend with local atomic control channel."""
 
 from __future__ import annotations
 
@@ -14,8 +14,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .common import (
-    PROVIDER,
+from pair_core.common import (
     _one_line,
     _popen_process_group_kwargs,
     _prepare_popen_command,
@@ -24,49 +23,25 @@ from .common import (
     _signal_process_group_graceful,
     _terminate_process_group,
     _write_json_atomic,
-    build_user_message_payload,
+    send_control_command,
 )
+from pair_core.contract import ExitCode
+
+from .config import PROVIDER
 from .events import (
     extract_init_metadata,
     extract_result_payload,
     extract_session_id,
     launch_watch_terminal,
 )
+from .media import build_user_message_payload
 from .print_backend import _is_startup_network_error
+
+__all__ = ["ControlError", "run_stream_backend", "send_control_command"]
 
 
 class ControlError(RuntimeError):
     """Raised when a Claude `control_request` fails or times out."""
-
-
-def send_control_command(
-    control_dir: Path,
-    payload: dict[str, Any],
-    timeout: float = 15.0,
-) -> dict[str, Any]:
-    """Send an atomic file-based control command (`status` / `steer` / `interrupt`) and wait for reply."""
-    req_id = uuid.uuid4().hex
-    req_path = control_dir / f"req-{req_id}.json"
-    resp_path = control_dir / f"resp-{req_id}.json"
-    _write_json_atomic(req_path, {"id": req_id, "expires_at": time.time() + timeout, **payload})
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if resp_path.exists():
-            data = _read_json_safe(resp_path)
-            try:
-                resp_path.unlink()
-            except OSError:
-                pass
-            if data is None:
-                raise RuntimeError(f"Malformed control response in {resp_path}")
-            return data
-        time.sleep(0.05)
-    try:
-        if req_path.exists():
-            req_path.unlink()
-    except OSError:
-        pass
-    raise TimeoutError(f"Timed out waiting for control response in {control_dir}")
 
 
 def run_stream_backend(
@@ -84,6 +59,8 @@ def run_stream_backend(
     images: list[Path] | None = None,
     child_env: dict[str, str] | None = None,
     live_extra: dict[str, Any] | None = None,
+    entrypoint: Path | None = None,
+    prefix_args: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Run a persistent bidirectional Claude `stream-json` session with live `status`/`steer`/`interrupt`."""
     del job_id
@@ -128,13 +105,13 @@ def run_stream_backend(
         "steers_sent": 0,
         "interrupted": False,
         "watch_script": None,
-        "exit_code": 0,
+        "exit_code": int(ExitCode.OK),
         "timed_out": False,
         "idle_timed_out": False,
         "status": "error",
         "report_text": "",
         "structured_output": None,
-        # Internal live-tracking fields (stripped or preserved safely)
+        # Internal live-tracking fields
         "current_step": "初始化 stream 会话",
         "ready_for_control": False,
         "turn_active": False,
@@ -183,13 +160,15 @@ def run_stream_backend(
     def write_live(pid: int) -> None:
         with state_lock:
             init_meta = state["init_meta"] or {}
+            is_steerable = bool(state["ready_for_control"] and not run_done_event.is_set())
             payload: dict[str, Any] = {
                 "provider": PROVIDER,
                 "pid": pid,
                 "wrapper_pid": os.getpid(),
                 "action": args.action,
                 "backend": "stream",
-                "steerable": bool(state["ready_for_control"] and not run_done_event.is_set()),
+                "steerable": is_steerable,
+                "interruptible": is_steerable,
                 "control_dir": str(control_dir),
                 "mode": args.mode,
                 "cwd": str(cwd),
@@ -610,7 +589,11 @@ def run_stream_backend(
                                             "ok": False,
                                             "error": (
                                                 steer_err
-                                                or ("Run was cancelled or timed out before steer could be sent." if cancelled_now else None)
+                                                or (
+                                                    "Run was cancelled or timed out before steer could be sent."
+                                                    if cancelled_now
+                                                    else None
+                                                )
                                                 or "Claude process exited before steer could be sent."
                                             ),
                                         }
@@ -748,7 +731,12 @@ def run_stream_backend(
             # Write initial live.json with steerable=False before flushing the initial prompt
             write_live(proc.pid)
             if args.watch_terminal:
-                state["watch_script"] = launch_watch_terminal(run_dir, cwd)
+                state["watch_script"] = launch_watch_terminal(
+                    run_dir,
+                    cwd,
+                    entrypoint=entrypoint,
+                    prefix_args=prefix_args,
+                )
 
             timeout = float(args.timeout) if args.timeout and args.timeout > 0 else None
             idle_timeout = float(getattr(args, "idle_timeout", 0.0) or 0.0)
@@ -897,23 +885,23 @@ def run_stream_backend(
         if state["network_aborted"] or startup_net_failure:
             state["network_aborted"] = True
             state["status"] = "network_error"
-            state["exit_code"] = 3
+            state["exit_code"] = int(ExitCode.NETWORK_ERROR)
         elif state["idle_timed_out"]:
             state["status"] = "idle_timeout"
-            state["exit_code"] = 1
+            state["exit_code"] = int(ExitCode.ERROR)
         elif state["timed_out"]:
             state["status"] = "timeout"
-            state["exit_code"] = 1
+            state["exit_code"] = int(ExitCode.ERROR)
         elif state["interrupted"] or state["interrupt_accepted"]:
             state["interrupted"] = True
             state["status"] = "interrupted"
-            state["exit_code"] = 5
+            state["exit_code"] = int(ExitCode.INTERRUPTED)
         elif state["result_seen"] and not state["result_is_error"]:
             state["status"] = "ok"
-            state["exit_code"] = 0
+            state["exit_code"] = int(ExitCode.OK)
         else:
             state["status"] = "error"
-            state["exit_code"] = proc.returncode if proc.returncode not in (None, 0) else 1
+            state["exit_code"] = int(ExitCode.ERROR)
 
         report_text = (
             state["last_result_text"].strip()

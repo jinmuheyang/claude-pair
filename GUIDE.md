@@ -21,14 +21,13 @@ npx skills add jinmuheyang/claude-pair --skill claude-pair
 # 或直接克隆到 <host_skills_dir>/claude-pair
 ```
 
-安装后可执行一次干跑与离线单测验证（将 `<skill_dir>` 替换为你的实际安装目录；Windows 下在前面加 `python `）：
+安装后可执行一次干跑验证（将 `<skill_dir>` 替换为你的实际安装目录；Windows 下在前面加 `python `）：
 
 ```bash
 <skill_dir>/scripts/claude_run.py start --cwd /tmp --dry-run
-python3 -m unittest discover -s <skill_dir>/tests -v
 ```
 
-> 默认归档与 worktree 目录均为宿主中立路径：`~/.claude-pair/runs` 与 `~/.claude-pair/worktrees`（可通过环境变量 `CLAUDE_PAIR_RUNS_ROOT` / `CLAUDE_PAIR_WORKTREES_ROOT` 覆盖）。
+> 默认归档与 worktree 目录统一位于 `~/.cli-pair/runs/claude` 与 `~/.cli-pair/worktrees/claude`（优先级：`--runs-root` / `--worktrees-root` → 兼容环境变量 `CLAUDE_PAIR_RUNS_ROOT` / `CLAUDE_PAIR_WORKTREES_ROOT` → 统一环境变量 `CLI_PAIR_RUNS_ROOT` / `CLI_PAIR_WORKTREES_ROOT` → `CLI_PAIR_HOME`）。若磁盘上仍有旧版 `~/.claude-pair/{runs,worktrees}` 目录，程序绝不会自动删除或搬迁；可通过 `CLAUDE_PAIR_RUNS_ROOT=~/.claude-pair/runs` 按需查看或清理。
 
 ---
 
@@ -77,7 +76,7 @@ python3 -m unittest discover -s <skill_dir>/tests -v
 
 ### 场景 E：轻量隔离副线（`--worktree` · Tier 1 默认模式）
 - **适用**：同时推进 1–2 个互不干扰的副线，或不想弄脏主工作区。
-- **机制**（详见 [references/worktree.md](./references/worktree.md)）：`claude_run.py` 在 `~/.claude-pair/worktrees/<run_name>/<repo>` 托管创建 detached Git worktree，完成后自动输出 `=== GIT DIFF SUMMARY ===`。经你确认后，宿主以 `git apply --check` / `git apply --3way` + 拷贝范围内新增文件合回主区并复验，全绿后用 `git worktree remove` + `git worktree prune` 清理。
+- **机制**（详见 [references/worktree.md](./references/worktree.md)）：`claude_run.py` 在 `~/.cli-pair/worktrees/claude/<run_name>/<repo>` 托管创建 detached Git worktree，完成后自动输出 `=== GIT DIFF SUMMARY ===`。经你确认后，宿主以 `git apply --check` / `git apply --3way` + 拷贝范围内新增文件合回主区并复验，全绿后用 `git worktree remove` + `git worktree prune` 清理。
 - **话术示例**：
   > 「把任务 A 和任务 B 用 `/claude-pair` 的 `--worktree` 并行派给两个 Claude，先别自动合并，验收后汇报各自改动，我确认后再合回主工作区。」
 
@@ -92,7 +91,7 @@ python3 -m unittest discover -s <skill_dir>/tests -v
   > 「用 `/claude-pair` 的 `stream` 后端让 Claude 做这个模块迁移；如果中途我需要改方案，帮我直接 `steer` 纠偏。」
 
 ### 场景 H：会话分叉（`fork`）与多模态图片输入（`--image`）
-- **会话分叉 (`fork`)**：基于已有 `session_id` 执行 `fork`（底层 `--resume <id> --fork-session`，可叠加 `--worktree`），在不污染原会话的前提下尝试备选方案。
+- **会话分叉 (`fork`)**：基于已有 `session_id` 执行 `fork`（底层 `--resume <id> --fork-session`，可叠加 `--worktree`，同样支持 `--thread-id` 别名），在不污染原会话的前提下尝试备选方案。
 - **多模态输入 (`--image`)**：可重复传入本地 png/jpeg/webp/gif（单图上限 20 MB，自动转 base64 经 `stream-json` 发送），适用于 UI 修复、报错截图分析或视觉验稿。
 
 ---
@@ -105,12 +104,12 @@ python3 -m unittest discover -s <skill_dir>/tests -v
 | **会话句柄 (`--session-id`)** | `resume` / `fork` 统一使用 `--session-id <UUID>` | 同时兼容 `--thread-id <UUID>` 别名，方便从 `codex-pair` 切换 |
 | **权限模式 (`--mode`)** | `workspace-write`（`acceptEdits` + POSIX OS 沙箱 `autoAllowBashIfSandboxed: true` + 禁用 `EnterWorktree`/`ExitWorktree`） | Review 与 Peer 用 `read-only`（`dontAsk` + 禁用写工具 + 只读 Bash 白名单 + OS 沙箱）；`full-access`（`bypassPermissions`）必须经用户明确授权 |
 | **需用户显式授权的提权开关** | 默认全部关闭 | `--mode full-access`、`--trust`（加载项目/本地 `.claude/settings.json` hooks 与权限，默认仅 `--setting-sources user`）、`--allow-desktop`（开启 Chrome/外部桌面 MCP，默认无头隔离）、`--no-sandbox`、`--allow-nested`、`--watch-terminal` |
-| **递归防环护栏** | 自动维护 `PAIR_CALL_STACK`（默认 `PAIR_MAX_DEPTH=1`），默认阻止在 Claude 内再次嵌套调用 Claude | 确有需要时须经用户明确同意并加 `--allow-nested` |
+| **递归与自调用防环护栏** | 第 1 跳检测宿主环境变量（`CLAUDECODE` 会直接拦截自调 Claude），第 2+ 跳自动维护 `PAIR_CALL_STACK`（默认 `PAIR_MAX_DEPTH=1`）并清理子进程宿主标记 | 确有需要时须经用户明确同意并加 `--allow-nested` |
 | **模型、思考与预算** | 继承 `~/.claude/settings.json` | 按需传 `--model`、`--effort`（`low`/`medium`/`high`/`xhigh`/`max`）、`--fallback-model`、`--max-budget-usd <美元上限>` |
 | **结构化收据与代理降级** | 默认自由文本 `report.md`；`--receipt review/task` 或 `--output-schema` 默认走 Claude 原生 `--json-schema` 校验并落盘 `receipt.json` | 若自定义网关/中转代理不支持 `StructuredOutput` 工具层，传 `--no-native-json-schema` 退回正文 JSON 提取+校验 |
 | **网络 Preflight** | 自动读取环境变量或 `~/.claude/settings.json` 中的 `ANTHROPIC_BASE_URL`；若启用了 `CLAUDE_CODE_USE_BEDROCK` / `VERTEX` / `FOUNDRY` 则自动跳过直连 Anthropic 检查 | 特殊非 HTTPS/自定义环境可用 `--no-preflight` |
 | **超时与防卡死** | 异步后台执行、零轮询；默认总超时 6 小时（`--timeout 21600`） | 易挂起任务可加 `--idle-timeout <秒>`，静默超时自动中止并保留 `session_id` 与日志 |
-| **运行归档与 Worktree** | `~/.claude-pair/runs/` 与 `~/.claude-pair/worktrees/`（支持环境变量覆盖） | `runs` 查历史与花费/Token，`worktrees` 审遗留工作树，`prune` 清理旧归档 |
+| **运行归档与 Worktree** | `~/.cli-pair/runs/claude` 与 `~/.cli-pair/worktrees/claude`（支持 `CLAUDE_PAIR_*` / `CLI_PAIR_*` / `CLI_PAIR_HOME` 覆盖） | `runs` 查历史与花费/Token，`worktrees` 审遗留工作树，`prune` 清理旧归档 |
 
 ---
 
@@ -139,7 +138,7 @@ python3 -m unittest discover -s <skill_dir>/tests -v
 
 # 2. 回放某次历史运行日志并立即退出
 <skill_dir>/scripts/claude_run.py watch \
-  --run-dir ~/.claude-pair/runs/<timestamp>-<job_id> --no-follow
+  --run-dir ~/.cli-pair/runs/claude/<timestamp>-<job_id> --no-follow
 
 # 3. 演练检查最终解析出的 CLI 路径、设置与命令（不实际运行、不建归档目录）
 <skill_dir>/scripts/claude_run.py start \
@@ -155,13 +154,13 @@ python3 -m unittest discover -s <skill_dir>/tests -v
   --message "改用方案 B，保持公共 API 签名不变"
 <skill_dir>/scripts/claude_run.py interrupt
 
-# 6. 预览并清理超过 14 天的旧归档（保留最近 20 条，自动跳过运行中任务）
+# 6. 预览并清理超过 14 天的旧归档（保留最近 20 条，自动跳过运行中任务与活跃 worktree）
 <skill_dir>/scripts/claude_run.py prune --days 14 --keep 20 --dry-run
 ```
 
 **退出码速查**：
 - `0`：正常完成（`ok`）
 - `1`：Claude 执行失败（`error`）、墙钟超时（`timeout`）或静默超时（`idle_timeout`）
-- `2`：参数错误、校验失败、递归防环拦截（`PAIR_CALL_STACK`）或前置环境错误
+- `2`：参数错误、校验失败、递归/自调用防环拦截（`CLAUDECODE` / `PAIR_CALL_STACK`）或前置环境错误
 - `3`：网络 preflight 未通过，或启动阶段连接失败（`network_error`）
 - `5`：运行中的 `stream` 轮次已被 `interrupt` 优雅中断（`interrupted`，`session_id` 与日志已保留，可继续 `resume`）
